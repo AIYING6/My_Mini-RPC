@@ -1,0 +1,5 @@
+[soak] call failure: PROTOCOL_ERROR Duplicate request_id received on one connection
+[soak] call failure: PROTOCOL_ERROR Duplicate request_id received on one connection
+[soak] call failure: PROTOCOL_ERROR Duplicate request_id received on one connection
+[soak] call failure: UNAVAILABLE RPC connection is unavailable
+[soak] call failure: PROTOCOL_ERROR Duplicate request_id received on one connection

@@ -1,0 +1,18 @@
+/build/
+/build-*/
+/.cache/
+/.vscode/
+compile_commands.json
+*.log
+*.pid
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+core
+core.*
+.DS_Store
+
+# Generated benchmark and soak outputs
+/benchmark-output/
+/soak-output/

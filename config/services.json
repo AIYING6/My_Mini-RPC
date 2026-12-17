@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "services": [
+    {
+      "name": "DemoService",
+      "endpoints": [
+        {
+          "id": "demo-local-a",
+          "host": "127.0.0.1",
+          "port": 18896,
+          "min_connections": 2,
+          "max_connections": 3,
+          "max_inflight_per_connection": 1,
+          "max_waiting_requests": 4,
+          "connect_timeout_ms": 1000,
+          "retry_initial_delay_ms": 50,
+          "retry_maximum_delay_ms": 500
+        }
+      ]
+    }
+  ]
+}

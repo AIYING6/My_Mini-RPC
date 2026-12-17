@@ -1,0 +1,211 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly long soak: Sunday 18:00 UTC. Kept in the same workflow so the build
+    # steps cannot drift from the push/PR jobs. The per-push job runs a short
+    # smoke; this one is the trend/leak detector.
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+    inputs:
+      soak_seconds:
+        description: 'Soak duration in seconds (max 14400 = 4h)'
+        required: false
+        default: '1800'
+
+jobs:
+  build-and-test:
+    strategy:
+      matrix:
+        compiler: [g++, clang++]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+          -DMMRPC_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure ASan and UBSan
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMMRPC_ENABLE_ASAN=ON
+          -DMMRPC_ENABLE_UBSAN=ON
+          -DMMRPC_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure
+
+  thread-sanitizer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure TSan
+        run: >-
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMMRPC_ENABLE_TSAN=ON
+          -DMMRPC_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test concurrency-sensitive targets
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+        run: >-
+          ctest --test-dir build --output-on-failure
+          -R "mmrpc_(event_loop|pending_call|cancellation|worker_pool|task|service_discovery|connection_pool|graceful_shutdown|retry_throttle|server_observability|server_protection|rpc_integration)_test"
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure Clang libFuzzer target
+        run: >-
+          cmake -S . -B build-fuzz -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++
+          -DMMRPC_BUILD_TESTS=OFF
+          -DMMRPC_BUILD_EXAMPLES=OFF
+          -DMMRPC_BUILD_FUZZERS=ON
+          -DMMRPC_WARNINGS_AS_ERRORS=ON
+      - name: Build fuzzer
+        run: cmake --build build-fuzz --parallel --target mmrpc_rpc_codec_fuzz
+      - name: Run bounded fuzz smoke
+        run: build-fuzz/bin/mmrpc_rpc_codec_fuzz -runs=1000
+
+  static-analysis:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang-tidy
+      - name: Configure compile database
+        run: >-
+          cmake -S . -B build-tidy -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Build production libraries
+        run: cmake --build build-tidy --parallel --target mmrpc_rpc
+      - name: Run clang-tidy on all production translation units
+        run: >-
+          find src -type f -name '*.cpp' -print0
+          | xargs -0 clang-tidy -p build-tidy
+
+  reliability-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >-
+          cmake -S . -B build-reliability -G Ninja
+          -DCMAKE_BUILD_TYPE=Debug
+          -DMMRPC_WARNINGS_AS_ERRORS=ON
+      - name: Build soak target
+        run: cmake --build build-reliability --parallel --target mmrpc_soak
+      - name: Fault-injected soak smoke
+        env:
+          SOAK_SECONDS: "15"
+          SOAK_WARMUP_SECONDS: "5"
+          SOAK_QUIET: "1"
+        run: bash scripts/run_mmrpc_soak.sh build-reliability "${{ runner.temp }}/soak"
+
+  weekly-soak:
+    # Evidence tier: "trend", not "smoke" and not "release-grade". Runs 30 min
+    # on a schedule so RSS/FD growth and call failures surface as a weekly
+    # signal rather than only when someone remembers to run it by hand. Longer
+    # campaigns are a manual workflow_dispatch with a larger input.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure Release build
+        run: >-
+          cmake -S . -B build-soak -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DMMRPC_BUILD_TESTS=OFF
+          -DMMRPC_WARNINGS_AS_ERRORS=ON
+      - name: Build soak target
+        run: cmake --build build-soak --parallel --target mmrpc_soak
+      - name: Resolve soak duration
+        id: duration
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.soak_seconds }}" ]; then
+            SECS="${{ inputs.soak_seconds }}"
+          else
+            SECS=1800
+          fi
+          if [ "$SECS" -gt 14400 ]; then SECS=14400; fi
+          echo "seconds=$SECS" >> "$GITHUB_OUTPUT"
+      - name: Run long soak
+        env:
+          SOAK_SECONDS: ${{ steps.duration.outputs.seconds }}
+          SOAK_QUIET: "1"
+        run: bash scripts/run_mmrpc_soak.sh build-soak "${{ runner.temp }}/soak"
+      - name: Upload soak summary and samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-soak-${{ github.run_id }}
+          path: ${{ runner.temp }}/soak/
+          retention-days: 90
+      - name: Summarize
+        if: always()
+        run: |
+          echo "### Weekly soak (${{ steps.duration.outputs.seconds }}s)" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "${{ runner.temp }}/soak/summary.json" ]; then
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("My_Mini_RPC soak: ok=%d failed=%d kicks=%d rps=%.1f rss_growth_kb=%d fd_growth=%d pass=%s" % (d["ok"], d["failed"], d["kicks"], d["throughput_rps"], d["rss_growth_kb"], d["fd_growth"], d["pass"]))' "${{ runner.temp }}/soak/summary.json" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "soak summary missing (job failed before writing it)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  production-library-coverage:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang llvm
+      - name: Run production-library coverage gate
+        env:
+          COVERAGE_MIN_LINES: "70"
+          COVERAGE_MIN_FUNCTIONS: "80"
+          COVERAGE_MIN_BRANCHES: "50"
+        run: bash scripts/run_coverage.sh build-coverage
+      - name: Upload coverage summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: production-library-coverage
+          path: |
+            benchmark-output/coverage/report.txt
+            benchmark-output/coverage/summary.json
